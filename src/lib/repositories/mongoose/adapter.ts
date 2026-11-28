@@ -10,6 +10,7 @@ import {
   type DtoMapper,
   type LeanRecord,
 } from "@/lib/repositories/mongoose/mapping";
+import { isPersistedMoney } from "@/lib/repositories/mongoose/money";
 import { buildPage, toSkipLimit } from "@/lib/repositories/mongoose/pagination";
 import {
   paginationParams,
@@ -29,8 +30,12 @@ import {
  *   `connectToDatabase()` (existing layer) is awaited before each operation. It is lazy and cached.
  * - Every query and write gets `ctx.session` explicitly. A provided session is never dropped.
  *   The adapter never starts, commits, aborts or ends a session.
- * - Reads use `lean()` plus an explicit `projection` allowlist plus an explicit mapper.
+ * - Reads use `lean()` plus `useBigInt64` plus an explicit `projection` allowlist plus an explicit mapper.
+ *   `useBigInt64` makes BSON long values arrive as `bigint` (exact). The mapper converts Money with
+ *   `moneyFromPersistence`. A `bigint` is rejected if it is left in a DTO.
  *   Results are plain DTO values. A Mongoose Document never leaves the adapter.
+ * - A `bigint` is accepted in a create or update only as a `PersistedMoney` made by `toPersistedMoney`.
+ *   Any other `bigint` is rejected. Filters never accept a `bigint`.
  * - Callers cannot pass query or update objects. Filters are equality on allowlisted fields with scalar
  *   values only. Creates and updates accept only allowlisted fields. MongoDB operators cannot be injected.
  * - Pagination is validated again here (page size is at most MAX_PAGE_SIZE). Sorting is fixed (`_id`).
@@ -111,6 +116,8 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 /** Values may be scalars, null, arrays and plain objects. Object keys must not look like operators or paths. */
 function isSafeValue(value: unknown, depth = 0): boolean {
   if (value === null) return true;
+  // The only accepted `bigint` boundary: a value issued by `toPersistedMoney` (validated, frozen, tracked).
+  if (isPersistedMoney(value)) return true;
   if (value instanceof Date || value instanceof Types.ObjectId) return true;
   if (typeof value === "string" || typeof value === "boolean") return true;
   if (typeof value === "number") return Number.isFinite(value);
@@ -180,6 +187,8 @@ export function createMongooseAdapter<
   const creatable = assertFieldList("Creatable", config.fields.creatable ?? [], true);
   const updatable = assertFieldList("Updatable", config.fields.updatable ?? [], true);
   const sort = { _id: 1 } as const;
+  /** BSON long must come back as `bigint` (exact). Applied to every lean read, including find-and-update. */
+  const leanReadOptions = { useBigInt64: true } as const;
 
   const toDto = (raw: unknown): TDto => mapRecord(raw as LeanRecord<TRaw>, mapper);
 
@@ -206,7 +215,7 @@ export function createMongooseAdapter<
   async function findById(id: string, ctx: RepositoryContext): Promise<TDto | null> {
     if (!isObjectIdString(id)) return null;
     return run("findById", async () => {
-      const raw = await model.findOne({ _id: id }).select(projection).session(ctx.session ?? null).lean();
+      const raw = await model.findOne({ _id: id }).select(projection).session(ctx.session ?? null).setOptions({ ...leanReadOptions }).lean();
       return raw === null ? null : toDto(raw);
     });
   }
@@ -229,6 +238,7 @@ export function createMongooseAdapter<
           .select(projection)
           .sort(sort)
           .session(ctx.session ?? null)
+          .setOptions({ ...leanReadOptions })
           .lean();
         return raw === null ? null : toDto(raw);
       });
@@ -250,6 +260,7 @@ export function createMongooseAdapter<
           .skip(skip)
           .limit(limit)
           .session(ctx.session ?? null)
+          .setOptions({ ...leanReadOptions })
           .lean();
         return buildPage(rows.map(toDto), params, total);
       });
@@ -273,6 +284,7 @@ export function createMongooseAdapter<
           .findOneAndUpdate({ _id: id }, { $set: set }, { returnDocument: "after", runValidators: true })
           .select(projection)
           .session(ctx.session ?? null)
+          .setOptions({ ...leanReadOptions })
           .lean();
         if (raw === null) throw recordNotFound();
         return toDto(raw);

@@ -32,6 +32,8 @@ Decisions (approved):
 | `src/lib/repositories/mongoose/adapter.ts` | `createMongooseAdapter()` — safe, injected-Model helper |
 | `src/lib/repositories/mongoose/mapping.ts` | `DtoMapper`, `mapRecord()` (leak guard), `idToString()`, `isObjectIdString()` |
 | `src/lib/repositories/mongoose/pagination.ts` | `toSkipLimit()`, `buildPage()` |
+| `src/lib/repositories/mongoose/money.ts` | `toPersistedMoney()`, `moneyFromPersistence()`, `PersistedMoney` (BSON long boundary) |
+| `src/lib/repositories/mongoose/money-schema.ts` | `moneySchema` (embedded Mongoose `BigInt` schema) |
 
 Existing files `src/lib/db/*` and `src/lib/errors/index.ts` are unchanged. `runInTransaction` is unchanged:
 one attempt, no automatic retry. Retry and ambiguous-commit policy stay deferred.
@@ -100,7 +102,7 @@ Built-in guarantees:
 
 - The Model is injected. No `mongoose.connect()`. The existing `connectToDatabase()` is awaited (lazy and cached).
 - Every query and write receives `ctx.session`. With no session the adapter still calls `.session(null)` explicitly.
-- Reads use `lean()` and the `projection` allowlist. Writes convert the created document to a plain object before mapping.
+- Reads use `lean()`, `useBigInt64` and the `projection` allowlist. Writes convert the created document to a plain object before mapping.
 - Field-name allowlists are validated when the adapter is created (no `$`, no `.`, no `_id`, no `__v`, projection not empty).
 - Sorting is fixed to `_id`. A caller cannot choose a sort or an operator.
 - `count` and `find` in `findPage` run one after another, because one session cannot run parallel operations.
@@ -115,7 +117,7 @@ A mapper is written by hand for each domain: `(raw: LeanRecord<TRaw>) => TDto`.
 - Convert `_id` with `idToString()`. DTOs hold plain values (string, number, boolean, `Date`, plain objects, arrays).
 - `mapRecord()` rejects a Mongoose Document (or subdocument) as input and anywhere in the output.
   A violation is a programming error and throws `RepositoryOperationError("DocumentLeakError")`.
-- Money fields in DTOs follow the domain `Money` contract. The BSON representation is **not decided** here.
+- Money fields in DTOs follow the domain `Money` contract (`number`). Money is stored as BSON long. The mapper converts with `moneyFromPersistence()`. A `bigint` in a DTO is rejected. See [money-persistence.md](./money-persistence.md).
 
 ## 6. ClientSession propagation and transactions
 
@@ -183,5 +185,5 @@ Update safety:
 
 ## 10. Not in scope
 
-Business repositories and schemas, BSON Money, indexes and migrations, retry and ambiguous-commit policy, delete and bulk operations,
+Business repositories and schemas, indexes and migrations, retry and ambiguous-commit policy, delete and bulk operations,
 cursor pagination, authentication and authorization, CI integration-test infrastructure.

@@ -8,7 +8,8 @@ import { MoneyError } from "./errors";
  * Invariants: `amount` is a safe integer (never a float, NaN or Infinity),
  * `-0` is normalised to `0`. Negative amounts are allowed so that differences
  * can be expressed. Domain types that must be non-negative check this themselves.
- * BSON storage type is decided in Phase 3. Do not assume `number` maps to an integer type.
+ * Storage: BSON long (int64) via an explicit bigint conversion at the persistence boundary.
+ * See docs/repositories/money-persistence.md. This file has no database logic.
  */
 export type Money = Readonly<{ amount: number; currency: Currency }>;
 

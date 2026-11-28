@@ -13,6 +13,8 @@ vi.mock("@/lib/logger", () => ({
 
 import { createMongooseAdapter } from "@/lib/repositories/mongoose/adapter";
 import { idToString } from "@/lib/repositories/mongoose/mapping";
+import { moneyFromPersistence, toPersistedMoney, type PersistedMoney } from "@/lib/repositories/mongoose/money";
+import { MoneyError, money } from "@/lib/money";
 import { DuplicateKeyError, RepositoryOperationError } from "@/lib/repositories/errors";
 import { MAX_PAGE_SIZE, NO_SESSION, repositoryContext } from "@/lib/repositories/types";
 import { DatabaseConnectionError, NotFoundError, ValidationError } from "@/lib/errors";
@@ -37,6 +39,7 @@ function query(result: unknown) {
     skip: vi.fn(() => q),
     limit: vi.fn(() => q),
     session: vi.fn(() => q),
+    setOptions: vi.fn(() => q),
     lean: vi.fn(() => q),
     then: (ok: (v: unknown) => unknown, bad: (e: unknown) => unknown) => Promise.resolve(result).then(ok, bad),
   };
@@ -391,5 +394,214 @@ describe("adapter configuration", () => {
   it.each(["$where", "a.b", "_id", "__v", "", "1abc", "na me"])("rejects the invalid field name %j", (name) => {
     expect(() => createMongooseAdapter<Raw, object>({ ...base, fields: { projection: [name as never] } })).toThrow(RepositoryOperationError);
     expect(() => createMongooseAdapter<Raw, object, never, never, "name">({ ...base, fields: { projection: ["name"], updatable: [name as never] } })).toThrow(RepositoryOperationError);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------
+// Money persistence (BSON long). The model is a double. Real BSON type evidence is in the integration test.
+
+interface PricedRaw {
+  code: string;
+  price: PersistedMoney;
+}
+interface PricedDto {
+  id: string;
+  code: string;
+  price: { amount: number; currency: "TOMAN" };
+}
+
+/** A model double with priced records. A test may pass its own model and then its own mocks win. */
+function pricedModel() {
+  const model = makeModel();
+  const priced = () => pricedRecord(5n);
+  model.findOne.mockImplementation(() => query(priced()));
+  model.find.mockImplementation(() => query([priced()]));
+  model.findOneAndUpdate.mockImplementation(() => query(priced()));
+  model.create.mockImplementation(async () => [{ toObject: priced }] as never);
+  return model;
+}
+
+function makePriced(model = pricedModel()) {
+  const adapter = createMongooseAdapter<PricedRaw, PricedDto, "code", "code" | "price", "price">({
+    model: model as never,
+    mapper: (r) => ({ id: idToString(r._id), code: r.code, price: moneyFromPersistence(r.price) }),
+    fields: {
+      projection: ["code", "price"],
+      filterable: ["code"],
+      creatable: ["code", "price"],
+      updatable: ["price"],
+    },
+  });
+  return { adapter, model };
+}
+
+const pricedRecord = (amount: unknown, currency: unknown = "TOMAN") => ({
+  _id: id,
+  code: "c1",
+  price: { amount, currency },
+});
+
+describe("money persistence: reads use useBigInt64", () => {
+  it("sets useBigInt64 on every lean read path, together with lean and the session", async () => {
+    const { adapter, model } = makePriced();
+    await adapter.findById(VALID_ID, txn);
+    await adapter.getById(VALID_ID, txn);
+    await adapter.findOneBy({ code: "c1" }, txn);
+    await adapter.findPage({ page: 1, pageSize: 5 }, txn);
+    await adapter.updateById(VALID_ID, { price: toPersistedMoney(money(5)) }, txn);
+
+    const queries = [
+      ...model.findOne.mock.results,
+      ...model.find.mock.results,
+      ...model.findOneAndUpdate.mock.results,
+    ].map((r) => r.value as ReturnType<typeof query>);
+    expect(queries).toHaveLength(5);
+    for (const q of queries) {
+      expect(q.setOptions).toHaveBeenCalledExactlyOnceWith({ useBigInt64: true });
+      expect(q.lean).toHaveBeenCalledTimes(1);
+      expect(q.session).toHaveBeenCalledExactlyOnceWith(session);
+    }
+  });
+
+  it("does not set useBigInt64 on count (it returns a number, not a document)", async () => {
+    const { adapter, model } = makePriced();
+    await adapter.findPage({ page: 1, pageSize: 5 }, NO_SESSION);
+    const count = model.countDocuments.mock.results[0].value as ReturnType<typeof query>;
+    expect(count.setOptions).not.toHaveBeenCalled();
+  });
+});
+
+describe("money persistence: the mapper returns safe Domain numbers", () => {
+  it.each([0n, 5n, -5n, 2n ** 31n, 2n ** 40n, BigInt(Number.MAX_SAFE_INTEGER), BigInt(Number.MIN_SAFE_INTEGER)])(
+    "BSON long %s arrives as bigint and leaves as a number",
+    async (b) => {
+      const model = pricedModel();
+      model.findOne.mockImplementation(() => query(pricedRecord(b)));
+      const { adapter } = makePriced(model);
+      const dto = await adapter.getById(VALID_ID, NO_SESSION);
+      expect(typeof dto.price.amount).toBe("number");
+      expect(dto.price).toEqual({ amount: Number(b), currency: "TOMAN" });
+      expect(() => JSON.stringify(dto)).not.toThrow();
+    },
+  );
+
+  it("page items are numbers too", async () => {
+    const model = pricedModel();
+    model.find.mockImplementation(() => query([pricedRecord(2n ** 40n), { ...pricedRecord(7n), _id: new Types.ObjectId() }]));
+    const { adapter } = makePriced(model);
+    const page = await adapter.findPage({ page: 1, pageSize: 10 }, NO_SESSION);
+    expect(page.items.map((i) => i.price.amount)).toEqual([1099511627776, 7]);
+    expect(JSON.stringify(page)).not.toContain("n\"");
+  });
+
+  it.each([
+    ["above the safe range", BigInt(Number.MAX_SAFE_INTEGER) + 1n],
+    ["the largest int64", 2n ** 63n - 1n],
+    ["below the safe range", BigInt(Number.MIN_SAFE_INTEGER) - 1n],
+  ])("rejects an unsafe stored value (%s) with MoneyError and does not return a DTO", async (_l, b) => {
+    const model = pricedModel();
+    model.findOne.mockImplementation(() => query(pricedRecord(b)));
+    const { adapter } = makePriced(model);
+    const error = await adapter.getById(VALID_ID, NO_SESSION).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(MoneyError);
+    expect((error as MoneyError).moneyCode).toBe("MONEY_OVERFLOW");
+    expect(String((error as Error).message)).not.toMatch(/9007199254740992|9223372036854775807/);
+    expect(m.loggerError).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["an int32 or double (a number)", 5],
+    ["a BSON Long object (read without useBigInt64)", { _bsontype: "Long", low: 5, high: 0 }],
+    ["a string", "5"],
+    ["null", null],
+  ])("fails closed for a stored amount that is %s", async (_l, amount) => {
+    const model = pricedModel();
+    model.findOne.mockImplementation(() => query(pricedRecord(amount)));
+    const { adapter } = makePriced(model);
+    await expect(adapter.getById(VALID_ID, NO_SESSION)).rejects.toBeInstanceOf(MoneyError);
+  });
+
+  it("fails closed for an unsupported stored currency", async () => {
+    const model = pricedModel();
+    model.findOne.mockImplementation(() => query(pricedRecord(5n, "USD")));
+    const { adapter } = makePriced(model);
+    const error = await adapter.getById(VALID_ID, NO_SESSION).catch((e: unknown) => e);
+    expect((error as MoneyError).moneyCode).toBe("MONEY_INVALID_CURRENCY");
+  });
+
+  it("a mapper that forgets to convert is caught: the bigint never leaves the adapter", async () => {
+    const model = pricedModel();
+    model.findOne.mockImplementation(() => query(pricedRecord(5n)));
+    const adapter = createMongooseAdapter<PricedRaw, unknown>({
+      model: model as never,
+      mapper: (r) => ({ code: r.code, price: r.price }),
+      fields: { projection: ["code", "price"] },
+    });
+    await expect(adapter.getById(VALID_ID, NO_SESSION)).rejects.toBeInstanceOf(RepositoryOperationError);
+  });
+});
+
+describe("money persistence: bigint enters only through toPersistedMoney", () => {
+  it("create accepts a PersistedMoney and passes the same frozen value with the session", async () => {
+    const { adapter, model } = makePriced();
+    const price = toPersistedMoney(money(2 ** 40));
+    await adapter.create({ code: "c1", price }, txn);
+    expect(model.create).toHaveBeenCalledWith([{ code: "c1", price }], { session });
+    const [docs] = model.create.mock.calls[0] as unknown as [{ price: unknown }[]];
+    expect(docs[0].price).toBe(price);
+  });
+
+  it("create returns a DTO with a number from the created document", async () => {
+    const model = pricedModel();
+    model.create.mockResolvedValue([{ toObject: () => ({ _id: id, code: "c1", price: { amount: 2n ** 40n, currency: "TOMAN" } }) }] as never);
+    const { adapter } = makePriced(model);
+    const dto = await adapter.create({ code: "c1", price: toPersistedMoney(money(2 ** 40)) }, NO_SESSION);
+    expect(dto.price).toEqual({ amount: 2 ** 40, currency: "TOMAN" });
+  });
+
+  it("updateById accepts a PersistedMoney in an explicit $set", async () => {
+    const { adapter, model } = makePriced();
+    const price = toPersistedMoney(money(9_000));
+    await adapter.updateById(VALID_ID, { price }, txn);
+    expect(model.findOneAndUpdate).toHaveBeenCalledWith({ _id: VALID_ID }, { $set: { price } }, { returnDocument: "after", runValidators: true });
+  });
+
+  it.each([
+    ["a hand-built bigint record", () => ({ amount: 5n, currency: "TOMAN" })],
+    ["a copy of a PersistedMoney", () => ({ ...toPersistedMoney(money(5)) })],
+    ["a bare bigint", () => 5n],
+    ["a bigint nested in an object", () => ({ inner: { amount: 5n } })],
+    ["a bigint inside an array", () => [5n]],
+  ])("rejects %s in create and update, and does not write", async (_l, make) => {
+    const { adapter, model } = makePriced();
+    await expect(adapter.create({ code: "c1", price: make() } as never, txn)).rejects.toBeInstanceOf(ValidationError);
+    await expect(adapter.updateById(VALID_ID, { price: make() } as never, txn)).rejects.toBeInstanceOf(ValidationError);
+    expect(model.create).not.toHaveBeenCalled();
+    expect(model.findOneAndUpdate).not.toHaveBeenCalled();
+  });
+
+  it("rejects a PersistedMoney in a non-allowlisted field, and a bigint in any filter", async () => {
+    const { adapter, model } = makePriced();
+    const price = toPersistedMoney(money(5));
+    await expect(adapter.create({ code: "c1", price, other: price } as never, NO_SESSION)).rejects.toBeInstanceOf(ValidationError);
+    await expect(adapter.findOneBy({ code: 5n } as never, NO_SESSION)).rejects.toBeInstanceOf(ValidationError);
+    await expect(adapter.findOneBy({ price } as never, NO_SESSION)).rejects.toBeInstanceOf(ValidationError);
+    await expect(adapter.findPage({ page: 1, pageSize: 1 }, NO_SESSION, { code: price } as never)).rejects.toBeInstanceOf(ValidationError);
+    expect(model.create).not.toHaveBeenCalled();
+    expect(model.findOne).not.toHaveBeenCalled();
+    expect(model.find).not.toHaveBeenCalled();
+  });
+
+  it("an operator object around a PersistedMoney is still rejected", async () => {
+    const { adapter, model } = makePriced();
+    const price = toPersistedMoney(money(5));
+    await expect(adapter.updateById(VALID_ID, { price: { $inc: price } } as never, NO_SESSION)).rejects.toBeInstanceOf(ValidationError);
+    expect(model.findOneAndUpdate).not.toHaveBeenCalled();
+  });
+
+  it("the generic adapter without money still rejects every bigint (unchanged behavior)", async () => {
+    const { adapter, model } = makeAdapter();
+    await expect(adapter.updateById(VALID_ID, { name: 5n } as never, NO_SESSION)).rejects.toBeInstanceOf(ValidationError);
+    expect(model.findOneAndUpdate).not.toHaveBeenCalled();
   });
 });
