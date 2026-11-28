@@ -64,6 +64,7 @@ Behavior verified in Mongoose 9.13.1 and the driver (BSON level, no server neede
 
 - The mapper calls `moneyFromPersistence`. DTOs hold ordinary numbers. `JSON.stringify` on a DTO works.
 - `mapRecord` rejects a DTO that holds a `bigint` at any depth (`RepositoryOperationError`, "BigIntLeakError"), as it already rejects Documents.
+  The walk fails closed: containers nested deeper than 20 levels are rejected (`DtoTooDeepError`), never skipped. Circular references end the walk (each object is visited once). Map and Set contents are checked too.
 - No `BigInt.prototype.toJSON` patch. No lossy `Number()` without the exact check. A `bigint` never reaches a Service, Server Action, Route Handler, API payload or Client component.
 
 ## 7. Evidence (tests)

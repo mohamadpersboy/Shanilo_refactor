@@ -44,30 +44,58 @@ function containsPersistenceObject(value: unknown, depth = 0): boolean {
   return children.some((child) => containsPersistenceObject(child, depth + 1));
 }
 
+/** Containers (objects, arrays, Map, Set) may nest at most this deep in a DTO. The root container is level 1. */
+const MAX_DTO_DEPTH = 20;
+
 /**
  * Check the whole value tree for a `bigint`. A DTO must hold ordinary numbers only (Money amounts are
  * converted with `moneyFromPersistence`). `JSON.stringify` throws on a `bigint`, and a lossy `Number()`
  * conversion is not allowed, so a `bigint` in a DTO is a programming error.
+ *
+ * Fail closed:
+ * - A `bigint` is found at any level up to `MAX_DTO_DEPTH`.
+ * - A container nested deeper than `MAX_DTO_DEPTH` is rejected (`DtoTooDeepError`). It is never skipped,
+ *   because a `bigint` below the limit would pass the boundary unseen.
+ * - A circular reference ends the walk: each object is visited once (`WeakSet`). A `bigint` inside a cycle
+ *   is still found on the first visit.
+ * - Map keys and values and Set values are checked too (`Object.values` does not see them).
  */
-function containsBigInt(value: unknown, depth = 0): boolean {
-  if (typeof value === "bigint") return true;
-  if (value === null || typeof value !== "object" || depth > 20) return false;
-  if (value instanceof Date || value instanceof Types.ObjectId) return false;
-  const children = Array.isArray(value) ? value : Object.values(value);
-  return children.some((child) => containsBigInt(child, depth + 1));
+function assertNoBigInt(root: unknown): void {
+  const seen = new WeakSet<object>();
+
+  const visit = (value: unknown, level: number): void => {
+    if (typeof value === "bigint") throw new RepositoryOperationError("BigIntLeakError");
+    if (value === null || typeof value !== "object") return;
+    if (value instanceof Date || value instanceof Types.ObjectId) return;
+    if (seen.has(value)) return;
+    if (level >= MAX_DTO_DEPTH) throw new RepositoryOperationError("DtoTooDeepError"); // this is container number level + 1
+    seen.add(value);
+    const children: Iterable<unknown> =
+      value instanceof Map
+        ? [...value.keys(), ...value.values()]
+        : value instanceof Set
+          ? value
+          : Array.isArray(value)
+            ? value
+            : Object.values(value);
+    for (const child of children) visit(child, level + 1);
+  };
+
+  visit(root, 0);
 }
 
 /**
  * Run the mapper on a lean record and verify the result.
  * - The input must not be a Document (the adapter always uses lean queries).
  * - The output must not contain a Document or subdocument anywhere.
- * - The output must not contain a `bigint` anywhere (persistence-only type).
+ * - The output must not contain a `bigint` anywhere (persistence-only type). Nesting deeper than
+ *   `MAX_DTO_DEPTH` containers is rejected, never skipped.
  * A violation is a programming error. It throws `RepositoryOperationError` (no data in the message).
  */
 export function mapRecord<TRaw, TDto>(raw: TRaw, mapper: DtoMapper<TRaw, TDto>): TDto {
   if (isPersistenceObject(raw)) throw new RepositoryOperationError("DocumentLeakError");
   const dto = mapper(raw);
   if (containsPersistenceObject(dto)) throw new RepositoryOperationError("DocumentLeakError");
-  if (containsBigInt(dto)) throw new RepositoryOperationError("BigIntLeakError");
+  assertNoBigInt(dto);
   return dto;
 }
