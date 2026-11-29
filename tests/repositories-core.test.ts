@@ -318,6 +318,47 @@ describe("DTO bigint detection: depth limit and cycles", () => {
     expect(run(dto)).toBe(dto);
   });
 
+  describe("a shared object reached by a shallow path and by a path beyond the depth limit", () => {
+    // The shallow visit must not hide the deep one. The depth limit applies to every path, not only the first.
+    // In `{ shallow: s, deep: nest(n, s) }` the root is level 0 and `s` sits at level n + 1 on the deep path.
+    // The limit is 20 containers, so `s` at level 20 (n = 19) is the 21st container and must be rejected.
+    const shared = () => ({ id: "shared", amount: 1 });
+
+    it("rejects the deep path even though the object was already visited through the shallow path", () => {
+      const s = shared();
+      const dto = { shallow: s, deep: nest(LIMIT - 1, s) }; // `shallow` is visited first, so `s` is already "seen"
+      expect(failure(dto).driverErrorName).toBe("DtoTooDeepError");
+    });
+
+    it("rejects it when the deep path comes first as well", () => {
+      const s = shared();
+      expect(failure({ deep: nest(LIMIT - 1, s), shallow: s }).driverErrorName).toBe("DtoTooDeepError");
+    });
+
+    it("rejects it through arrays, Map values and Set values", () => {
+      const s = shared();
+      expect(failure({ shallow: [s], deep: nestArrays(LIMIT - 1, s) }).driverErrorName).toBe("DtoTooDeepError");
+      expect(failure({ shallow: s, deep: nest(LIMIT - 2, new Map([["k", s]])) }).driverErrorName).toBe("DtoTooDeepError");
+      expect(failure({ shallow: s, deep: nest(LIMIT - 2, new Set([s])) }).driverErrorName).toBe("DtoTooDeepError");
+    });
+
+    it("rejects it for a shared object that has children of its own", () => {
+      const s = { inner: { list: [{ n: 1 }] } };
+      expect(failure({ shallow: s, deep: nest(LIMIT - 1, s) }).driverErrorName).toBe("DtoTooDeepError");
+    });
+
+    it("accepts the same shared object when the second path stays within the limit", () => {
+      const s = shared();
+      const dto = { shallow: s, deep: nest(LIMIT - 2, s) }; // `s` at level 19 = the 20th container
+      expect(run(dto)).toBe(dto);
+    });
+
+    it("still finds a bigint in a shared object reached by two paths", () => {
+      const s = { amount: 5n };
+      expect(failure({ shallow: s, other: { again: s } }).driverErrorName).toBe("BigIntLeakError");
+    });
+  });
+
   it("looks inside Map and Set values", () => {
     expect(failure({ m: new Map([["k", 5n]]) }).driverErrorName).toBe("BigIntLeakError");
     expect(failure({ m: new Map([[5n, "v"]]) }).driverErrorName).toBe("BigIntLeakError");

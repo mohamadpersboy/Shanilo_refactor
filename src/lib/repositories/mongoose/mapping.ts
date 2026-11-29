@@ -56,8 +56,9 @@ const MAX_DTO_DEPTH = 20;
  * - A `bigint` is found at any level up to `MAX_DTO_DEPTH`.
  * - A container nested deeper than `MAX_DTO_DEPTH` is rejected (`DtoTooDeepError`). It is never skipped,
  *   because a `bigint` below the limit would pass the boundary unseen.
- * - A circular reference ends the walk: each object is visited once (`WeakSet`). A `bigint` inside a cycle
- *   is still found on the first visit.
+ * - The depth limit is checked on every path, also for an object that was already visited by a shallower path.
+ * - A circular reference ends the walk: each object's children are walked once (`WeakSet`). A `bigint` inside a
+ *   cycle is still found on the first visit.
  * - Map keys and values and Set values are checked too (`Object.values` does not see them).
  */
 function assertNoBigInt(root: unknown): void {
@@ -67,8 +68,10 @@ function assertNoBigInt(root: unknown): void {
     if (typeof value === "bigint") throw new RepositoryOperationError("BigIntLeakError");
     if (value === null || typeof value !== "object") return;
     if (value instanceof Date || value instanceof Types.ObjectId) return;
-    if (seen.has(value)) return;
+    // The depth limit comes BEFORE the `seen` check. It applies to every path. An object first visited through a
+    // shallow path must still be rejected when another path reaches it beyond the limit.
     if (level >= MAX_DTO_DEPTH) throw new RepositoryOperationError("DtoTooDeepError"); // this is container number level + 1
+    if (seen.has(value)) return;
     seen.add(value);
     const children: Iterable<unknown> =
       value instanceof Map
