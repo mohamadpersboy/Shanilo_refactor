@@ -73,7 +73,7 @@
 | O-07 | `Order.currentPaymentId` | بازبینی بعداً | Order/Payment Integration |
 | O-08 | جایگاه پرداخت ترکیبی در MVP یا Post-MVP | OPEN | Scope Phase 11 و 12 |
 | O-10 | داده Production و دسترسی (OD-10) | OPEN | Seed و داده مرجع |
-| O-11 | نوع BSON دقیق برای Money (M-02) | OPEN | تصمیم با تست در Phase 3 |
+| O-11 | نوع BSON دقیق برای Money (M-02) | DECIDED: BSON long (Int64). جزئیات: بخش «تصمیم O-11» پایین | — |
 | O-12 | State Machine دقیق پرداخت ترکیبی | DEFERRED به Checkout/Payment | — |
 | O-13 | مرز Transaction هر عملیات مالی | DEFERRED به فاز همان عملیات | — |
 
@@ -152,7 +152,7 @@ Phase 3 نباید Schema یا Collection «تصادفی» بسازد (Master Pr
 | پرداخت ترکیبی: Crash بین کسر Credit و نتیجه درگاه | بالا | طراحی Checkout/Payment. |
 | `operation_records` با Schema زودهنگام | متوسط | PAY-08: بعد از Consumer. |
 | حذف سوابق Idempotency و اجرای دوباره | بالا | PAY-05: بدون TTL. |
-| BSON Double برای Money | متوسط | فقط Safe Integer. تصمیم با تست. |
+| BSON Double برای Money | متوسط | رد شد (O-11). Money در BSON فقط long است. |
 | امنیت VPS: Firewall، Authentication، Backup | بالا | خارج از Phase 3. OPEN. |
 
 ---
@@ -161,3 +161,13 @@ Phase 3 نباید Schema یا Collection «تصادفی» بسازد (Master Pr
 1. تأیید این سند.
 2. تصمیم درباره Master Prompt و Operating Rules (اصلاح Vercel).
 3. نوشتن Phase 3 Implementation Prompt.
+
+---
+
+## تصمیم O-11 — نوع BSON برای Money (Owner، 2026-11-29)
+
+- نوع ذخیره در MongoDB: BSON `long` (Int64). نوع Mongoose Schema: `BigInt`. نوع Domain: همان `number` با `Number.isSafeInteger()`.
+- مرز Persistence تبدیل صریح و بدون اتلاف انجام می‌دهد. خواندن با `useBigInt64` انجام می‌شود. مقدار خارج از Safe Integer رد می‌شود. `bigint` هرگز وارد DTO، Service، API یا Client نمی‌شود.
+- رد شد: Int32 (دامنه کم)، Double (Float)، Decimal128 (برای کسر است و Money کسر ندارد).
+- پیاده‌سازی و دلیل‌ها: `docs/repositories/money-persistence.md`. کد: `src/lib/repositories/mongoose/money.ts` و `money-schema.ts`.
+- Index & Migration Foundation همچنان Remaining است. هیچ داده‌ای Migrate نشد.

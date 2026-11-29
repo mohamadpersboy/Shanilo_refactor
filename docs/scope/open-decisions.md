@@ -117,7 +117,7 @@
 | نسخه دقیق MongoDB (Production) | OPEN |
 | نام Replica Set | OPEN |
 | Backup، Monitoring، جزئیات Firewall و Authentication روی VPS | OPEN |
-| نوع BSON دقیق برای Money | OPEN (تصمیم با تست در Phase 3) |
+| نوع BSON دقیق برای Money | DECIDED (2026-11-29): BSON long (Int64) + Mongoose `BigInt`. جزئیات: `docs/scope/phase-3-scope-lock.md` (O-11) و `docs/repositories/money-persistence.md` |
 | Seller Payable، Settlement، Wallet | OPEN |
 | پرداخت دیرهنگام (U11): انتقال وضعیت، Reconciliation، رسیدگی دستی | OPEN |
 | آزادسازی یا بازگرداندن Credit بعد از شکست درگاه | OPEN |
@@ -145,7 +145,7 @@ Blockerهای Money که حل شدند: جهت Wallet/Credit (OD-01)، مدل Ta
 
 | مورد | وضعیت | Blocks Phase 2؟ |
 |---|---|---|
-| BSON Storage Type برای Money (Int32، Long یا گزینه دیگر) | تصمیم در Phase 3 با تست | خیر. |
+| BSON Storage Type برای Money (Int32، Long یا گزینه دیگر) | DECIDED (2026-11-29): Long (Int64). نگاه کن به O-11 در `phase-3-scope-lock.md` | خیر. |
 | مرز نهایی Transaction هر عملیات مالی | به‌روزرسانی DR-06: مرز هر عملیات مالی در فاز همان عملیات تعیین می‌شود. Phase 3 فقط زیرساخت و قرارداد Transaction را می‌سازد. | خیر. |
 | Operation ID و Idempotency Key برای Settlement | بعد از طراحی Payable مشخص می‌شود. `settlement:{orderId}` فرض نمی‌شود. | خیر. |
 | Settlement Rounding | Phase 12 (وابسته به Commission و Seller Financial Rules) | خیر. |
